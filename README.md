@@ -1,19 +1,25 @@
 # CarTunnel
 
-面向车机的自建节点 VPN 客户端，可利用 VPN 服务绕过车机流量管控实现免流量。已测试支持 iCAR 03，其余车机需自行测试。
+面向 Android 车机的自建节点网络客户端。以 VMess AEAD + WebSocket 连接自建服务端，为车机提供可管理的网络出口与内网互通能力。适用于 Android 9 及以上 arm64 设备；已在 iCAR 03 上验证，其余车型与设备需自行测试。
 
-原理：
-车机流量到期后，实际存在一些白名单域名可访问，如：baidu.com
-该apk使用websocket伪装流量域名发到vpn服务器，再由vpn服务器进行分发，需要自建相应vpn服务并开放公网访问，该项目提供服务端部署方式。
+## 设计背景
 
-理论上支持所有以该方式限制流量的车机或android硬件。
+部分车机在流量套餐结束后会进入「受限网络」状态：仅允许访问运营商或厂商指定的一组域名（例如 `baidu.com`），其余流量被丢弃。这类环境常见于车厂定制的联网策略、企业访客网络、酒店与公共 Wi-Fi。
+
+CarTunnel 面向这类受限网络环境提供客户端与服务端：
+
+- **受限网络下的连通性**：客户端以 WebSocket 承载 VMess，并将 HTTP `Host` 头设置为该网络实际放行的域名，使连接在受限网络中可通过。`Host` 值由服务端部署时指定，也可在客户端手工修改。
+- **服务端出口**：自建服务端（Xray-core）接收连接后按标准规则转发，可同时服务于多台车机与移动设备。
+- **配置可移植**：节点配置以 JSON 或 `vmess://` URI 形式导出，便于在车机、手机、桌面端之间互换。
+
+> 该客户端不修改任何计费、认证或运营商侧逻辑。它所做的只是在受限网络中为合法自建的服务端建立可达连接。使用前请确认你对该网络、该车辆账号与所经过的线路具有合法处置权。
 
 ## 已支持功能
 
 - VMess AEAD + WebSocket、全局 IPv4 VPN，适用于 Android 9 及以上 arm64 设备。
 - JSON / VMess URI 导入导出、手工配置、多节点选择与管理。
 - 节点出口延迟测试、一键连接与断开。
-- 开机连接、失败重试、网络切换重连、唤醒恢复及绕过局域网。
+- 开机连接、失败重试、网络切换重连、唤醒恢复及局域网直连排除。
 - 本地凭据加密保存、脱敏诊断与复制。
 - 横屏双栏、竖屏布局及系统浅色 / 深色主题。
 - 首次使用展示 MIT 协议及免责声明，同意后进入应用。
@@ -34,17 +40,46 @@
 
 ## 服务端部署
 
-服务端只需要 [deploy.sh](deploy/server/deploy.sh)。准备 Ubuntu、Docker Engine 和 Docker Compose plugin，将脚本复制到服务器后执行：
+服务端只需要 [deploy/server/deploy.sh](deploy/server/deploy.sh)。准备 Ubuntu、Docker Engine 和 Docker Compose plugin，将脚本复制到服务器后执行：
 
 ```sh
 sudo bash deploy.sh
 ```
 
-脚本会交互式询问部署目录、公网 IPv4 或域名、映射到公网的 TCP 端口以及 WS Host，然后生成 Xray 配置、`compose.yaml` 和客户端导入凭据并启动容器。WS Host 默认 `www.baidu.com`，用于匹配车机网络白名单；不同车机和运营商的白名单策略可能不同，需要自行测试，也可以部署时输入其他域名。
+脚本会交互式询问部署目录、公网 IPv4 或域名、映射到公网的 TCP 端口以及 WebSocket `Host` 值，然后生成 Xray 配置、`compose.yaml` 和客户端导入凭据并启动容器。
+
+`Host` 值（`WS_HOST`）是 WebSocket 握手时携带的 HTTP `Host` 头，默认 `www.baidu.com`。在受限网络中，该值决定连接能否被放行：
+
+- 不同的网络环境（车厂策略、运营商、企业访客网络）放行的域名集合不同，需要针对目标网络实测。
+- 该值与服务端实际域名无关，只影响握手阶段的可达性判定。
+- 部署时可输入任意符合 `[A-Za-z0-9.-]+` 的域名。
 
 部署完成后，在云安全组和主机防火墙放行所输入的 TCP 端口。客户端 JSON 位于部署目录的 `client/cartunnel-profile.json`，可通过应用的 **导入配置** 直接导入；`client/cartunnel-vmess-uri.txt` 可用于粘贴导入。凭据文件仅 root 可读，请勿公开。
 
 自动化部署可通过环境变量提供参数；非交互模式必须设置 `SERVER_ADDRESS`，可选设置 `DEPLOY_DIR`、`PUBLIC_PORT` 和 `WS_HOST`。脚本发现已有配置、同名容器或端口占用时会停止，不覆盖现有凭据。
+
+### 自建国网的组合建议
+
+CarTunnel 与 EasyTier、WireGuard、Tailscale 等组网工具可以并行使用，边界如下：
+
+| 组合 | 做法 | 说明 |
+| --- | --- | --- |
+| CarTunnel + EasyTier | EasyTier 开 `no_tun`，只提供 socks5 出口 | Android 一次只允许一个 `VpnService` 生效；CarTunnel 持有 tun，EasyTier 作为旁路组网 |
+| 多客户端共享出口 | 服务端 `outbounds` 中把 `freedom` 换成其他出站 | 需要自行编排 Xray 路由 |
+| 仅做内网穿透 | 客户端只勾选需要的网段 | 见「设置 → 路由」 |
+
+## 调试与故障排查
+
+车机上无 root 时，调试入口受限于 adb shell 权限：
+
+```sh
+# 当前网络与代理状态
+adb shell dumpsys connectivity | grep -E 'InterfaceName|TransportInfo'
+# 应用日志
+adb logcat -v time | grep -i cartunnel
+# 检查是否被其他 VpnService 抢占
+adb shell ps -A | grep -iE 'clash|vpn|tunnel'
+```
 
 ## 开源协议与使用免责
 
